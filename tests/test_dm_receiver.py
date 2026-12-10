@@ -244,7 +244,10 @@ def test_dm_body_is_literal_and_blocking_helpers_run_off_loop(
         assert (
             asyncio.run(
                 plugin.handle_meshtastic_message(
-                    packet(decoded={"text": text}), "unused", None, "unused"
+                    packet(decoded={"portnum": 1, "text": text}),
+                    "unused",
+                    None,
+                    "unused",
                 )
             )
             is True
@@ -291,6 +294,22 @@ def test_malformed_or_empty_text_is_ignored(plugin, delivery, incoming):
     assert (
         asyncio.run(plugin.handle_meshtastic_message(incoming, "", "Sender", ""))
         is False
+    )
+    delivery.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        {"portnum": "DETECTION_SENSOR_APP", "text": "sensor event"},
+        {"portnum": True, "text": "invalid port"},
+        {"portnum": "TEXT_MESSAGE_APP", "text": "🙂", "emoji": 1, "replyId": 9},
+    ],
+)
+def test_text_on_other_ports_and_reactions_are_not_forwarded(plugin, delivery, decoded):
+    """Only received text messages enter the inbox."""
+    assert not asyncio.run(
+        plugin.handle_meshtastic_message(packet(decoded=decoded), "", "Sender", "")
     )
     delivery.room_send.assert_not_awaited()
 

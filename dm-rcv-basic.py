@@ -25,6 +25,7 @@ import asyncio
 import re
 from collections.abc import Mapping
 
+from meshtastic.protobuf.portnums_pb2 import TEXT_MESSAGE_APP
 from mmrelay.db_utils import get_longname
 from mmrelay.matrix_utils import connect_matrix
 from mmrelay.plugins.base_plugin import BasePlugin
@@ -131,6 +132,13 @@ class Plugin(BasePlugin):
         decoded = packet.get("decoded")
         if not isinstance(decoded, Mapping):
             self.logger.debug("Received non-text DM packet, ignoring")
+            return False
+        portnum = decoded.get("portnum")
+        if portnum != "TEXT_MESSAGE_APP" and (
+            type(portnum) is not int or portnum != TEXT_MESSAGE_APP
+        ):
+            return False
+        if decoded.get("emoji") == 1 and decoded.get("replyId") is not None:
             return False
         message_text = decoded.get("text")
         if not isinstance(message_text, str) or not message_text.strip():
