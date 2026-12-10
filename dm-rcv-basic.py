@@ -29,9 +29,9 @@ from meshtastic.protobuf.portnums_pb2 import TEXT_MESSAGE_APP
 from mmrelay.db_utils import get_longname
 from mmrelay.matrix_utils import connect_matrix
 from mmrelay.plugins.base_plugin import BasePlugin
-from nio import RoomSendError
+from nio import AsyncClient, JoinResponse, RoomResolveAliasResponse, RoomSendResponse
 
-_ROOM_SYNC_TIMEOUT_SECONDS = 50.0
+_FORWARD_TIMEOUT_SECONDS = 50.0
 _ROOM_SYNC_POLL_SECONDS = 0.1
 _OPAQUE_ROOM_LOCALPART = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -188,126 +188,102 @@ class Plugin(BasePlugin):
         """Declare the inbox for plugin-owned room invitation handling."""
         return [self.dm_room]
 
-    async def _ensure_joined(self) -> bool:
-        """
-        Ensure the bot has joined the configured DM room.
-
-        Returns:
-            bool: True if the room is already joined or join succeeds; False otherwise.
-        """
+    async def _ensure_joined(self, matrix_client: AsyncClient) -> str | None:
+        """Return the inbox ID once it appears in this client's joined rooms."""
         async with self._join_lock:
-            matrix_client = await connect_matrix()
-            if matrix_client is None:
-                self.logger.error("Failed to connect to Matrix client for room join")
-                return False
-
             target_room = self.dm_room
             if target_room.startswith("#"):
-                try:
-                    alias_response = await matrix_client.room_resolve_alias(target_room)
-                except Exception:
-                    self.logger.exception(
-                        f"Error resolving DM room alias {target_room}"
-                    )
-                    return False
-
-                resolved_room_id = (
-                    getattr(alias_response, "room_id", None) if alias_response else None
-                )
-                if not resolved_room_id:
-                    error_details = (
-                        getattr(alias_response, "message", alias_response)
-                        if alias_response
-                        else "Unknown error"
-                    )
+                response = await matrix_client.room_resolve_alias(target_room)
+                if not isinstance(response, RoomResolveAliasResponse):
+                    self.logger.error("Failed to resolve DM room alias %s", target_room)
+                    return None
+                resolved_id = response.room_id
+                if (
+                    not isinstance(resolved_id, str)
+                    or not resolved_id.startswith("!")
+                    or not _is_room_reference(resolved_id)
+                ):
                     self.logger.error(
-                        f"Failed to resolve DM room alias {target_room}: {error_details}"
+                        "Matrix returned an invalid room ID for DM alias %s",
+                        target_room,
                     )
-                    return False
-                target_room = resolved_room_id
+                    return None
+                target_room = resolved_id
                 self.dm_room = target_room
 
             if target_room in matrix_client.rooms:
-                self.dm_room = target_room
-                self.logger.debug(f"Already in DM room {target_room}")
-                return True
+                return target_room
 
-            self.logger.info(f"Joining DM room {target_room}...")
-            try:
-                response = await matrix_client.join(target_room)
-            except Exception:
-                self.logger.exception(f"Error joining DM room {target_room}")
-                return False
-
-            joined_room_id = getattr(response, "room_id", None) if response else None
-            if not joined_room_id:
-                error_details = (
-                    getattr(response, "message", response)
-                    if response
-                    else "Unknown error"
-                )
+            self.logger.info("Joining DM room %s", target_room)
+            join_response = await matrix_client.join(target_room)
+            if not isinstance(join_response, JoinResponse):
+                self.logger.error("Failed to join DM room %s", target_room)
+                return None
+            if join_response.room_id != target_room:
                 self.logger.error(
-                    f"Failed to join DM room {target_room}: {error_details}"
+                    "Matrix returned a different room ID when joining DM room %s",
+                    target_room,
                 )
-                return False
+                return None
 
             # A client's synced event may still be set from an earlier sync.
-            # Wait for this room's state without clearing that shared event.
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + _ROOM_SYNC_TIMEOUT_SECONDS
-            while joined_room_id not in matrix_client.rooms:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(_ROOM_SYNC_POLL_SECONDS, remaining))
+            # The caller's deadline bounds this wait without clearing the event.
+            while target_room not in matrix_client.rooms:
+                await asyncio.sleep(_ROOM_SYNC_POLL_SECONDS)
 
-            if joined_room_id not in matrix_client.rooms:
-                self.logger.error(
-                    f"Joined DM room {joined_room_id}, but it never appeared in Matrix client rooms cache"
-                )
-                return False
+            self.logger.info("Joined DM room %s", target_room)
+            return target_room
 
-            self.logger.info(f"Joined DM room {joined_room_id} successfully")
-            self.dm_room = joined_room_id
-            return True
+    async def _send_to_inbox(self, body: str) -> None:
+        """Check membership and send using the same Matrix client."""
+        matrix_client = await connect_matrix()
+        if matrix_client is None:
+            self.logger.error("Failed to connect to Matrix to forward DM")
+            return
+        room_id = await self._ensure_joined(matrix_client)
+        if room_id is None:
+            return
+        room = matrix_client.rooms.get(room_id)
+        encrypted = getattr(room, "encrypted", None)
+        if encrypted is None:
+            self.logger.error("DM room %s has no known encryption state", room_id)
+            return
+        if encrypted and (
+            not getattr(matrix_client, "e2ee_enabled", False)
+            or getattr(matrix_client, "olm", None) is None
+        ):
+            self.logger.error(
+                "Cannot forward DM to encrypted room %s without E2EE", room_id
+            )
+            return
 
-    async def _forward_to_matrix(self, sender_longname, sender_id, message_text):
-        """
-        Send a direct Meshtastic message to the configured Matrix room.
+        response = await matrix_client.room_send(
+            room_id=room_id,
+            message_type="m.room.message",
+            content={"msgtype": "m.text", "body": body},
+            ignore_unverified_devices=True,
+        )
+        if (
+            not isinstance(response, RoomSendResponse)
+            or response.room_id != room_id
+            or not response.event_id
+        ):
+            self.logger.error("Failed to forward DM to Matrix room %s", room_id)
+            return
+        self.logger.info("Forwarded DM to Matrix room %s", room_id)
 
-        Formats the message (optionally prefixed with "[DM]") to include the sender's display name and node ID, then delivers it to the plugin's configured Matrix room.
-
-        Parameters:
-            sender_longname (str): Human-readable name for the sender (may be a resolved longname or a fallback ID string).
-            sender_id (str): Sender's Mesh node identifier.
-            message_text (str): Raw message text to forward.
-        """
+    async def _forward_to_matrix(
+        self, sender_longname: str, sender_id: str, message_text: str
+    ) -> None:
+        """Forward literal text within one deadline for connection, join, and send."""
+        prefix = "[DM] " if self.dm_prefix else ""
+        body = f"{prefix}{sender_longname} ({sender_id}): {message_text}"
         try:
-            if not await self._ensure_joined():
-                self.logger.warning(
-                    f"Skipping DM forward because room join failed for {self.dm_room}"
-                )
-                return
-
-            prefix = "[DM] " if self.dm_prefix else ""
-
-            # Format the message for Matrix
-            formatted_message = (
-                f"{prefix}{sender_longname} ({sender_id}): {message_text}"
+            await asyncio.wait_for(
+                self._send_to_inbox(body), timeout=_FORWARD_TIMEOUT_SECONDS
             )
-
-            response = await self.send_matrix_message(
-                self.dm_room, formatted_message, formatted=False
-            )
-            if response is None or isinstance(response, RoomSendError):
-                self.logger.error(
-                    "Failed to forward DM to Matrix room %s", self.dm_room
-                )
-                return
-            self.logger.info(f"Forwarded DM to Matrix room {self.dm_room}")
-
-        except Exception:
-            # Catch all exceptions to ensure plugin doesn't crash the relay
-            # send_matrix_message may raise various exceptions (network, API, etc.)
-            # Using broad exception handling for robustness in a plugin context
-            self.logger.exception("Failed to forward DM to Matrix")
+        except asyncio.TimeoutError:
+            self.logger.error("Timed out forwarding DM to Matrix room %s", self.dm_room)
+        except Exception as exc:
+            # Server error details may include the private message body.
+            self.logger.error("Failed to forward DM to Matrix (%s)", type(exc).__name__)

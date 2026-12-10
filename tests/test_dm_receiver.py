@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from mmrelay import matrix_utils
 from mmrelay.plugins import base_plugin
-from nio import RoomSendError, RoomSendResponse
+from nio import JoinResponse, RoomResolveAliasResponse, RoomSendError, RoomSendResponse
 
 ROOM = "!inbox:example.org"
 SPEC = importlib.util.spec_from_file_location(
@@ -42,12 +42,14 @@ def client(rooms=None):
     return SimpleNamespace(
         rooms={} if rooms is None else rooms,
         synced=synced,
-        join=AsyncMock(return_value=SimpleNamespace(room_id=ROOM)),
-        room_resolve_alias=AsyncMock(return_value=SimpleNamespace(room_id=ROOM)),
+        join=AsyncMock(return_value=JoinResponse(ROOM)),
+        room_resolve_alias=AsyncMock(
+            return_value=RoomResolveAliasResponse("#inbox:example.org", ROOM, [])
+        ),
     )
 
 
-def test_join_waits_for_room_state_after_an_earlier_sync(plugin, monkeypatch):
+def test_join_waits_for_room_state_after_an_earlier_sync(plugin):
     """A set sync event must not exhaust the wait before room state arrives."""
 
     async def scenario():
@@ -57,11 +59,10 @@ def test_join_waits_for_room_state_after_an_earlier_sync(plugin, monkeypatch):
             asyncio.get_running_loop().call_later(
                 0.01, matrix.rooms.update, {ROOM: object()}
             )
-            return SimpleNamespace(room_id=room_id)
+            return JoinResponse(room_id)
 
         matrix.join.side_effect = join
-        monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
-        assert await plugin._ensure_joined() is True
+        assert await plugin._ensure_joined(matrix) == ROOM
         matrix.join.assert_awaited_once_with(ROOM)
         assert matrix.synced.is_set()
 
@@ -72,25 +73,29 @@ def test_recreated_client_rejoins_room(plugin, monkeypatch):
     """Cached membership from another client must not bypass joining."""
 
     async def scenario():
-        first = client({ROOM: object()})
+        first = client({ROOM: SimpleNamespace(encrypted=False)})
         second = client()
 
         async def join(room_id):
-            second.rooms[room_id] = object()
-            return SimpleNamespace(room_id=room_id)
+            second.rooms[room_id] = SimpleNamespace(encrypted=False)
+            return JoinResponse(room_id)
 
         second.join.side_effect = join
+        first.room_send = AsyncMock(return_value=RoomSendResponse("$first", ROOM))
+        second.room_send = AsyncMock(return_value=RoomSendResponse("$second", ROOM))
         monkeypatch.setattr(
             receiver, "connect_matrix", AsyncMock(side_effect=[first, second])
         )
-        assert await plugin._ensure_joined() is True
-        assert await plugin._ensure_joined() is True
+        await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "first")
+        await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "second")
         second.join.assert_awaited_once_with(ROOM)
+        first.room_send.assert_awaited_once()
+        second.room_send.assert_awaited_once()
 
     asyncio.run(scenario())
 
 
-def test_concurrent_forwards_share_a_join(plugin, monkeypatch):
+def test_concurrent_forwards_share_a_join(plugin):
     """Serialize joining while allowing both forwards to observe room state."""
 
     async def scenario():
@@ -99,41 +104,45 @@ def test_concurrent_forwards_share_a_join(plugin, monkeypatch):
         async def join(room_id):
             await asyncio.sleep(0)
             matrix.rooms[room_id] = object()
-            return SimpleNamespace(room_id=room_id)
+            return JoinResponse(room_id)
 
         matrix.join.side_effect = join
-        monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
         assert await asyncio.gather(
-            plugin._ensure_joined(), plugin._ensure_joined()
-        ) == [
-            True,
-            True,
-        ]
+            plugin._ensure_joined(matrix), plugin._ensure_joined(matrix)
+        ) == [ROOM, ROOM]
         matrix.join.assert_awaited_once_with(ROOM)
 
     asyncio.run(scenario())
 
 
-def test_room_sync_timeout_is_bounded_and_retryable(plugin, monkeypatch):
+def test_room_sync_timeout_is_bounded_and_retryable(plugin, monkeypatch, caplog):
     """Missing room state refuses delivery without caching a successful join."""
 
     async def scenario():
         matrix = client()
-        monkeypatch.setattr(receiver, "_ROOM_SYNC_TIMEOUT_SECONDS", 0.01)
+        matrix.room_send = AsyncMock(return_value=RoomSendResponse("$event", ROOM))
+        monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
-        assert await asyncio.wait_for(plugin._ensure_joined(), timeout=1) is False
-        matrix.rooms[ROOM] = object()
-        assert await plugin._ensure_joined() is True
+        await asyncio.wait_for(
+            plugin._forward_to_matrix("Sender", "!a4bf9d0c", "first"), timeout=1
+        )
+        assert "Timed out forwarding DM" in caplog.text
+        matrix.room_send.assert_not_awaited()
+
+        matrix.rooms[ROOM] = SimpleNamespace(encrypted=False)
+        monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 1)
+        await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "second")
+        matrix.join.assert_awaited_once_with(ROOM)
+        matrix.room_send.assert_awaited_once()
 
     asyncio.run(scenario())
 
 
-def test_alias_resolution_registers_the_internal_room_id(plugin, monkeypatch):
+def test_alias_resolution_registers_the_internal_room_id(plugin):
     """Room ownership follows alias resolution without requiring matrix_rooms."""
     plugin.dm_room = "#inbox:example.org"
     matrix = client({ROOM: object()})
-    monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
-    assert asyncio.run(plugin._ensure_joined()) is True
+    assert asyncio.run(plugin._ensure_joined(matrix)) == ROOM
     assert plugin.handles_unmapped_rooms is True
     assert plugin.get_unmapped_room_ids() == [ROOM]
     matrix.join.assert_not_awaited()
@@ -164,6 +173,36 @@ def test_modern_room_id_is_accepted(plugin):
     assert inbox.get_unmapped_room_ids() == ["!opaque-room_id"]
 
 
+def test_join_cannot_redirect_an_inbox(plugin, monkeypatch):
+    """A different joined room cannot replace the configured destination."""
+    other_room = "!other:example.org"
+    matrix = client({other_room: SimpleNamespace(encrypted=False)})
+    matrix.join.return_value = JoinResponse(other_room)
+    matrix.room_send = AsyncMock()
+    monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
+
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+
+    assert plugin.get_unmapped_room_ids() == [ROOM]
+    matrix.room_send.assert_not_awaited()
+
+
+def test_alias_resolution_requires_a_room_id(plugin, monkeypatch):
+    """Refuse malformed alias results before attempting to join."""
+    alias = "#inbox:example.org"
+    plugin.dm_room = alias
+    matrix = client()
+    matrix.room_resolve_alias.return_value = RoomResolveAliasResponse(alias, alias, [])
+    matrix.room_send = AsyncMock()
+    monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
+
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+
+    assert plugin.get_unmapped_room_ids() == [alias]
+    matrix.join.assert_not_awaited()
+    matrix.room_send.assert_not_awaited()
+
+
 @pytest.mark.parametrize("failure", ["no_client", "join_error", "alias_error"])
 def test_join_failures_refuse_delivery(plugin, monkeypatch, failure):
     """Connection, join and alias failures leave the room unavailable."""
@@ -176,34 +215,41 @@ def test_join_failures_refuse_delivery(plugin, monkeypatch, failure):
         plugin.dm_room = "#inbox:example.org"
         matrix.room_resolve_alias.return_value = SimpleNamespace(message="Not found")
     monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
-    assert asyncio.run(plugin._ensure_joined()) is False
+    if matrix is not None:
+        matrix.room_send = AsyncMock()
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+    if matrix is not None:
+        matrix.room_send.assert_not_awaited()
 
 
-def test_join_cancellation_propagates_and_releases_lock(plugin, monkeypatch):
+def test_join_cancellation_propagates_and_releases_lock(plugin):
     """Relay shutdown must cancel a pending join and permit a later retry."""
 
     async def scenario():
         matrix = client()
         matrix.join.side_effect = asyncio.CancelledError
-        monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
         with pytest.raises(asyncio.CancelledError):
-            await plugin._ensure_joined()
+            await plugin._ensure_joined(matrix)
         assert not plugin._join_lock.locked()
         matrix.rooms[ROOM] = object()
-        assert await plugin._ensure_joined() is True
+        assert await plugin._ensure_joined(matrix) == ROOM
 
     asyncio.run(scenario())
 
 
 @pytest.fixture
 def delivery(plugin, monkeypatch):
-    """Keep the real DM detector and Matrix sender while replacing network I/O."""
+    """Keep the real DM detector while replacing network I/O."""
     plugin._my_node_id = 0x12345678
-    matrix = client({ROOM: object()})
+    matrix = client({ROOM: SimpleNamespace(encrypted=False)})
     matrix.room_send = AsyncMock(return_value=RoomSendResponse("$event", ROOM))
     connect = AsyncMock(return_value=matrix)
     monkeypatch.setattr(receiver, "connect_matrix", connect)
-    monkeypatch.setattr(matrix_utils, "connect_matrix", connect)
+    monkeypatch.setattr(
+        matrix_utils,
+        "connect_matrix",
+        AsyncMock(side_effect=AssertionError("Must send with the checked client")),
+    )
     return matrix
 
 
@@ -259,6 +305,7 @@ def test_dm_body_is_literal_and_blocking_helpers_run_off_loop(
             "msgtype": "m.text",
             "body": f"{'[DM] ' if prefix else ''}{name} (!a4bf9d0c): {text}",
         },
+        ignore_unverified_devices=True,
     )
     assert "private" not in caplog.text
     assert "Forwarded DM" in caplog.text
@@ -314,6 +361,44 @@ def test_text_on_other_ports_and_reactions_are_not_forwarded(plugin, delivery, d
     delivery.room_send.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("configured", "crypto_loaded", "should_send"),
+    [(False, False, False), (True, False, False), (True, True, True)],
+)
+def test_encrypted_room_requires_working_e2ee(
+    plugin, delivery, configured, crypto_loaded, should_send
+):
+    """Keep private messages out of an encrypted room when crypto is unavailable."""
+    delivery.rooms[ROOM].encrypted = True
+    delivery.e2ee_enabled = configured
+    delivery.olm = object() if crypto_loaded else None
+
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+
+    assert delivery.room_send.await_count == int(should_send)
+
+
+def test_send_timeout_cancels_the_pending_send(plugin, delivery, monkeypatch, caplog):
+    """Time out the entire forward, including a send after an immediate join."""
+    cancelled = False
+
+    async def pending_send(**kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled = True
+
+    delivery.room_send.side_effect = pending_send
+    monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
+
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+
+    assert cancelled
+    assert "Timed out forwarding DM" in caplog.text
+    delivery.room_send.assert_awaited_once()
+
+
 def test_numeric_sender_is_normalized_for_lookup_and_display(
     plugin, delivery, monkeypatch
 ):
@@ -331,7 +416,14 @@ def test_numeric_sender_is_normalized_for_lookup_and_display(
 
 
 @pytest.mark.parametrize(
-    "failure", [None, RoomSendError("Forbidden"), RuntimeError("offline")]
+    "failure",
+    [
+        None,
+        RoomSendError("Forbidden"),
+        RoomSendResponse("", ROOM),
+        RoomSendResponse("$event", "!other:example.org"),
+        RuntimeError("private payload in an exception"),
+    ],
 )
 def test_failed_matrix_sends_are_not_reported_as_delivered(
     plugin, delivery, caplog, failure
@@ -348,6 +440,7 @@ def test_failed_matrix_sends_are_not_reported_as_delivered(
         )
     assert "Forwarded DM" not in caplog.text
     assert "Failed to forward DM" in caplog.text
+    assert "private payload" not in caplog.text
 
 
 def test_delivery_cancellation_propagates(plugin, delivery):
