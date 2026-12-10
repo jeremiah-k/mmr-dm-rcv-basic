@@ -27,7 +27,8 @@ community-plugins:
 Restart MMR after saving the configuration.
 
 Invite the relay's Matrix account to the inbox room and give it permission to
-send messages. Use an internal room ID (`!room:server`) when possible. Relays
+send messages. Copy the room ID exactly as your Matrix client shows it
+(`!room:server` or `!opaque`). Relays
 that support plugin-owned rooms accept inbox invitations without a
 `matrix_rooms` entry; room aliases depend on alias metadata in the invitation.
 The plugin also resolves aliases and joins lazily when a DM arrives. Joining

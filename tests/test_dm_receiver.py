@@ -146,12 +146,22 @@ def test_inbox_ownership_does_not_expose_matrix_commands(plugin):
     assert plugin.get_matrix_commands() == []
 
 
-@pytest.mark.parametrize("room", [None, True, 123, "", "room", "!:server", "!room:"])
+@pytest.mark.parametrize(
+    "room",
+    [None, True, 123, "", "room", "!:server", "!room:", "#inbox", "!a b", "!a/b"],
+)
 def test_invalid_inbox_configuration_is_rejected(plugin, room):
     """Reject room values that cannot identify a Matrix room or alias."""
     plugin.config["dm_room"] = room
     with pytest.raises(ValueError, match="dm_room"):
         receiver.Plugin()
+
+
+def test_modern_room_id_is_accepted(plugin):
+    """Recognize Matrix v12 room IDs without a server suffix."""
+    plugin.config["dm_room"] = "!opaque-room_id"
+    inbox = receiver.Plugin()
+    assert inbox.get_unmapped_room_ids() == ["!opaque-room_id"]
 
 
 @pytest.mark.parametrize("failure", ["no_client", "join_error", "alias_error"])
