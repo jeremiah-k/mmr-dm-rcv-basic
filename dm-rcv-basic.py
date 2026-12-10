@@ -22,6 +22,7 @@ Example:
 """
 
 import asyncio
+import re
 from collections.abc import Mapping
 
 from mmrelay.db_utils import get_longname
@@ -31,6 +32,25 @@ from nio import RoomSendError
 
 _ROOM_SYNC_TIMEOUT_SECONDS = 50.0
 _ROOM_SYNC_POLL_SECONDS = 0.1
+_OPAQUE_ROOM_LOCALPART = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _is_room_reference(value: str) -> bool:
+    """Check the shape of a room ID or alias without interpreting its server."""
+    if not value.startswith(("!", "#")) or any(
+        not character.isprintable() or character.isspace() for character in value
+    ):
+        return False
+    try:
+        if len(value.encode("utf-8")) > 255:
+            return False
+    except UnicodeEncodeError:
+        return False
+
+    localpart, separator, server = value[1:].partition(":")
+    if separator:
+        return bool(localpart and server)
+    return value.startswith("!") and bool(_OPAQUE_ROOM_LOCALPART.fullmatch(localpart))
 
 
 class Plugin(BasePlugin):
@@ -77,13 +97,7 @@ class Plugin(BasePlugin):
         if not isinstance(dm_room, str):
             raise ValueError("'dm_room' must be a Matrix room ID or alias")
         self.dm_room = dm_room.strip()
-        localpart, separator, server = self.dm_room[1:].partition(":")
-        if (
-            not self.dm_room.startswith(("!", "#"))
-            or not localpart
-            or not separator
-            or not server
-        ):
+        if not _is_room_reference(self.dm_room):
             raise ValueError("'dm_room' must be a Matrix room ID or alias")
 
         # Optional configuration
