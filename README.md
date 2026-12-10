@@ -28,13 +28,15 @@ Restart MMR after saving the configuration.
 
 Invite the relay's Matrix account to the inbox room and give it permission to
 send messages. Copy the room ID exactly as your Matrix client shows it
-(`!room:server` or `!opaque`). Relays
-that support plugin-owned rooms accept inbox invitations without a
-`matrix_rooms` entry; room aliases depend on alias metadata in the invitation.
-The plugin also resolves aliases and joins lazily when a DM arrives. Joining
-waits up to 50 seconds for room state to reach the Matrix client. A failed join
-skips that forward; a later DM retries. Membership is checked against the active
-client on every forward, including after reconnects.
+(`!room:server` or `!opaque`). Relays that support plugin-owned rooms can
+accept inbox invitations using the configured room ID without a
+`matrix_rooms` entry. If you configure a room alias instead, the plugin
+resolves it when the first DM arrives and uses that room ID until restart.
+
+Each forward allows up to 50 seconds for connecting, joining, waiting for room
+state, and sending. The plugin checks membership on the client it sends with,
+including after reconnects. If the inbox is encrypted, configure E2EE for the
+relay account so the plugin can deliver messages there.
 
 Use a private inbox with an audience appropriate for direct messages. Everyone
 in that Matrix room can read the forwarded messages. Keep the inbox out of
@@ -46,8 +48,8 @@ are excluded from the inbox.
 
 Messages appear as: `[DM] Longname (DeviceID): Message`
 
-Names and message text are sent as plain text, preserving whitespace and literal
-Markdown or HTML characters. Plugin logs include sender IDs and message lengths,
+Names and message text preserve whitespace and literal Markdown or HTML
+characters. Plugin logs include sender IDs and message lengths,
 without DM text. Delivery failures are logged; messages are not stored for retry.
 
 ## Requirements
