@@ -4,7 +4,7 @@ A simple plugin for Meshtastic-Matrix-Relay that captures direct messages sent t
 
 ## What It Does
 
-- Receives direct messages sent to your relay node
+- Receives direct text messages sent to your relay node
 - Forwards them to a Matrix room for visibility
 - Includes sender information in forwarded messages
 - Requires minimal configuration
@@ -39,7 +39,8 @@ client on every forward, including after reconnects.
 Use a private inbox with an audience appropriate for direct messages. Everyone
 in that Matrix room can read the forwarded messages. Keep the inbox out of
 `matrix_rooms` unless ordinary conversation there should also reach the mesh.
-The plugin does not send Matrix replies back to the DM sender.
+The plugin does not send Matrix replies back to the DM sender. Radio reactions
+are excluded from the inbox.
 
 ## Message Format
 
