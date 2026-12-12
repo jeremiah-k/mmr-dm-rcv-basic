@@ -453,6 +453,19 @@ def test_encrypted_room_requires_working_e2ee(
     assert delivery.room_send.await_count == int(should_send)
 
 
+@pytest.mark.parametrize("flag", [None, 0, 1, "false"])
+def test_encryption_flag_must_be_boolean(plugin, delivery, caplog, flag):
+    """A room without a real boolean encryption flag never receives a DM."""
+    delivery.rooms[ROOM].encrypted = flag
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    delivery.room_send.assert_not_awaited()
+    assert "delivery outcome: failed" in caplog.text
+
+
 def test_send_timeout_cancels_the_pending_send(plugin, delivery, monkeypatch, caplog):
     """Time out the entire forward, including a send after an immediate join."""
     cancelled = False
