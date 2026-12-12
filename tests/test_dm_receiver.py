@@ -14,6 +14,7 @@ from mmrelay import matrix_utils, meshtastic_utils
 from mmrelay.plugins import base_plugin
 from nio import (
     JoinResponse,
+    LocalProtocolError,
     RoomGetStateEventError,
     RoomGetStateEventResponse,
     RoomResolveAliasResponse,
@@ -466,10 +467,12 @@ def test_send_timeout_cancels_the_pending_send(plugin, delivery, monkeypatch, ca
     delivery.room_send.side_effect = pending_send
     monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
 
-    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+    with caplog.at_level(logging.INFO):
+        asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
 
     assert cancelled
-    assert "Timed out forwarding DM" in caplog.text
+    assert "is uncertain" in caplog.text
+    assert "Timed out forwarding DM" not in caplog.text
     delivery.room_send.assert_awaited_once()
 
 
@@ -490,30 +493,80 @@ def test_numeric_sender_is_normalized_for_lookup_and_display(
 
 
 @pytest.mark.parametrize(
-    "failure",
+    "response",
     [
         None,
         RoomSendError("Forbidden"),
+        RoomSendError("Overloaded", status_code=502),
         RoomSendResponse("", ROOM),
         RoomSendResponse("$event", "!other:example.org"),
-        RuntimeError("private payload in an exception"),
     ],
 )
-def test_failed_matrix_sends_are_not_reported_as_delivered(
-    plugin, delivery, caplog, failure
-):
-    """A claimed DM may fail delivery without emitting a success log."""
-    if isinstance(failure, Exception):
-        delivery.room_send.side_effect = failure
-    else:
-        delivery.room_send.return_value = failure
+def test_unconfirmed_sends_are_reported_uncertain(plugin, delivery, caplog, response):
+    """Anything but a valid confirmation leaves the delivery outcome unknown."""
+    delivery.room_send.return_value = response
     with caplog.at_level(logging.INFO):
         assert (
             asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
             is True
         )
+    assert "delivery outcome: uncertain" in caplog.text
     assert "Forwarded DM" not in caplog.text
-    assert "Failed to forward DM" in caplog.text
+
+
+def test_client_declined_sends_report_failed(plugin, delivery, caplog):
+    """A 4xx rejection is an established non-delivery, not an unknown."""
+    delivery.room_send.return_value = RoomSendError("Forbidden", status_code=403)
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    assert delivery.room_send.await_count == 1
+    assert "delivery outcome: failed" in caplog.text
+    assert "Forwarded DM" not in caplog.text
+    assert "Forbidden" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        LocalProtocolError("unknown room"),
+        ValueError("malformed content"),
+    ],
+)
+def test_pre_dispatch_client_error_reports_failed(plugin, delivery, caplog, exception):
+    """A client refusal before dispatch is an established non-delivery."""
+    delivery.room_send.side_effect = exception
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    assert delivery.room_send.await_count == 1
+    assert "delivery outcome: failed" in caplog.text
+    assert "uncertain" not in caplog.text
+    assert "unknown room" not in caplog.text
+    assert "malformed content" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [ConnectionError("private payload in an exception"), RuntimeError("boom")],
+)
+def test_send_exception_after_dispatch_is_uncertain(
+    plugin, delivery, caplog, exception
+):
+    """An exception at the send is uncertain and never forwarded a second time."""
+    delivery.room_send.side_effect = exception
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    assert delivery.room_send.await_count == 1
+    assert "delivery outcome: uncertain" in caplog.text
+    assert "Failed to forward DM" not in caplog.text
     assert "private payload" not in caplog.text
 
 
@@ -581,3 +634,98 @@ def test_sender_lookup_failure_does_not_discard_a_claimed_dm(
         "[DM] !a4bf9d0c (!a4bf9d0c): hello"
     )
     assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("control", "outcome", "sends"),
+    [
+        ("missing_state", "failed", 0),
+        ("alias_mismatch", "failed", 0),
+        ("failed_join", "failed", 0),
+        ("delayed_sync", "sent", 1),
+        ("timeout_after_dispatch", "uncertain", 1),
+        ("unexpected_response", "uncertain", 1),
+    ],
+)
+def test_dm_is_consumed_on_every_delivery_outcome(
+    plugin, delivery, monkeypatch, caplog, control, outcome, sends
+):
+    """Every delivery outcome keeps the DM consumed by this handler."""
+    if control == "missing_state":
+        delivery.rooms.clear()
+        monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
+    elif control == "alias_mismatch":
+        delivery.rooms.clear()
+        delivery.join.return_value = JoinResponse("!other:example.org")
+    elif control == "failed_join":
+        delivery.rooms.clear()
+        delivery.join.return_value = SimpleNamespace(message="Forbidden")
+    elif control == "delayed_sync":
+        delivery.rooms.clear()
+
+        def join(room_id):
+            asyncio.get_running_loop().call_later(
+                0.01, delivery.rooms.update, {ROOM: SimpleNamespace(encrypted=False)}
+            )
+            return JoinResponse(room_id)
+
+        delivery.join.side_effect = join
+    elif control == "timeout_after_dispatch":
+        monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
+
+        async def pending_send(**kwargs):
+            await asyncio.Future()
+
+        delivery.room_send.side_effect = pending_send
+    else:
+        delivery.room_send.return_value = RoomSendResponse("", ROOM)
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    assert delivery.room_send.await_count == sends
+    assert f"delivery outcome: {outcome}" in caplog.text
+    if control == "alias_mismatch":
+        assert plugin.get_unmapped_room_ids() == [ROOM]
+
+
+def test_ambiguous_timeout_is_never_resent(plugin, delivery, monkeypatch, caplog):
+    """An uncertain send is neither retried nor downgraded to plaintext."""
+
+    async def pending_send(**kwargs):
+        await asyncio.Future()
+
+    delivery.room_send.side_effect = pending_send
+    monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
+
+    async def scenario():
+        assert (
+            await plugin.handle_meshtastic_message(packet(), "", "Sender", "") is True
+        )
+        assert delivery.room_send.await_count == 1
+        assert "uncertain" in caplog.text
+        assert delivery.rooms[ROOM].encrypted is False
+
+        delivery.room_send.side_effect = None
+        delivery.room_send.return_value = RoomSendResponse("$later", ROOM)
+        assert (
+            await plugin.handle_meshtastic_message(
+                packet(decoded={"portnum": "TEXT_MESSAGE_APP", "text": "later note"}),
+                "",
+                "Sender",
+                "",
+            )
+            is True
+        )
+        assert delivery.room_send.await_count == 2
+        first, second = (
+            call.kwargs["content"]["body"]
+            for call in delivery.room_send.await_args_list
+        )
+        assert first.endswith(": hello")
+        assert second.endswith(": later note")
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())

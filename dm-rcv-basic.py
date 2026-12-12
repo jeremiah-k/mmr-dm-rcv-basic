@@ -22,8 +22,9 @@ Example:
 """
 
 import asyncio
+import enum
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from meshtastic.protobuf.portnums_pb2 import TEXT_MESSAGE_APP
 from mmrelay.db_utils import get_longname
@@ -32,15 +33,36 @@ from mmrelay.plugins.base_plugin import BasePlugin
 from nio import (
     AsyncClient,
     JoinResponse,
+    LocalProtocolError,
     RoomGetStateEventError,
     RoomGetStateEventResponse,
     RoomResolveAliasResponse,
+    RoomSendError,
     RoomSendResponse,
 )
 
 _FORWARD_TIMEOUT_SECONDS = 50.0
 _ROOM_SYNC_POLL_SECONDS = 0.1
 _OPAQUE_ROOM_LOCALPART = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class _DeliveryOutcome(enum.Enum):
+    """Delivery outcome reported internally for a consumed direct message.
+
+    The handler consumes every claimed DM regardless of delivery; the
+    delivery attempt itself reports sent, failed, or uncertain. Failed
+    marks established non-delivery: a refusal before the send, a client
+    error raised before any request left the process, or the server
+    declining the event with a 4xx response. Uncertain covers any send
+    whose outcome is not established — a timeout, a cancellation, an HTTP
+    transport error, a 5xx server error, or a response that is not a
+    valid confirmation — and is never retried and never downgraded to
+    plaintext.
+    """
+
+    SENT = "sent"
+    FAILED = "failed"
+    UNCERTAIN = "uncertain"
 
 
 def _is_room_reference(value: str) -> bool:
@@ -130,8 +152,9 @@ class Plugin(BasePlugin):
             meshnet_name (str | None): Mesh network name (not used by this handler).
 
         Returns:
-            bool: True when a text DM is claimed, including a failed delivery;
-                False for packets this plugin does not handle.
+            bool: True when a text DM is claimed, on every delivery outcome, so
+                a failure cannot fall through to a general relay; False for
+                packets this plugin does not handle.
         """
 
         if not isinstance(packet, Mapping):
@@ -177,8 +200,14 @@ class Plugin(BasePlugin):
             "Received text DM from %s (%d characters)", sender_id, len(message_text)
         )
 
-        # Forward to Matrix room
-        await self._forward_to_matrix(sender_longname, sender_id, message_text)
+        # Forward to Matrix room. Consumption is retained on every delivery
+        # outcome so a failure cannot fall through to a general relay.
+        outcome = await self._forward_to_matrix(
+            sender_longname, sender_id, message_text
+        )
+        self.logger.info(
+            "DM from %s consumed; delivery outcome: %s", sender_id, outcome.value
+        )
 
         return True  # Indicate we handled this message
 
@@ -301,18 +330,27 @@ class Plugin(BasePlugin):
             return None
         return encrypted
 
-    async def _send_to_inbox(self, body: str) -> None:
-        """Check membership and send using the same Matrix client."""
+    async def _send_to_inbox(
+        self, body: str, report_uncertain: Callable[[], None]
+    ) -> _DeliveryOutcome:
+        """Check membership and send using the same Matrix client.
+
+        Returns the delivery outcome. Established non-deliveries report
+        failed: a refusal before the send, a client error raised before any
+        request left the process, or a 4xx server rejection. Everything
+        else at or beyond the send that is not a confirmation reports an
+        uncertain outcome. A cancellation propagates.
+        """
         matrix_client = await connect_matrix()
         if matrix_client is None:
             self.logger.error("Failed to connect to Matrix to forward DM")
-            return
+            return _DeliveryOutcome.FAILED
         room_id = await self._ensure_joined(matrix_client)
         if room_id is None:
-            return
+            return _DeliveryOutcome.FAILED
         encrypted = await self._inbox_encryption_state(matrix_client, room_id)
         if encrypted is None:
-            return
+            return _DeliveryOutcome.FAILED
         if encrypted and (
             getattr(matrix_client, "e2ee_enabled", False) is not True
             or getattr(matrix_client, "olm", None) is None
@@ -320,39 +358,97 @@ class Plugin(BasePlugin):
             self.logger.error(
                 "Cannot forward DM to encrypted room %s without E2EE", room_id
             )
-            return
+            return _DeliveryOutcome.FAILED
 
-        response = await matrix_client.room_send(
-            room_id=room_id,
-            message_type="m.room.message",
-            content={"msgtype": "m.text", "body": body},
-            # Deliberate: MMRelay's E2EE policy is trust on first use and
-            # delivers to unverified devices (docs/E2EE.md); refusing them
-            # would drop every encrypted DM until the inbox devices are
-            # verified.
-            ignore_unverified_devices=True,
-        )
+        try:
+            response = await matrix_client.room_send(
+                room_id=room_id,
+                message_type="m.room.message",
+                content={"msgtype": "m.text", "body": body},
+                # Deliberate: MMRelay's E2EE policy is trust on first use and
+                # delivers to unverified devices (docs/E2EE.md); refusing them
+                # would drop every encrypted DM until the inbox devices are
+                # verified.
+                ignore_unverified_devices=True,
+            )
+        except asyncio.CancelledError:
+            report_uncertain()
+            self.logger.error(
+                "DM delivery to Matrix room %s is uncertain; the send may have "
+                "reached the server",
+                room_id,
+            )
+            raise
+        except (LocalProtocolError, ValueError, TypeError) as exc:
+            # The client refused before any request left the process, so the
+            # message was never dispatched. Exception details may include the
+            # private message body.
+            self.logger.error(
+                "Failed to forward DM to Matrix room %s (%s)",
+                room_id,
+                type(exc).__name__,
+            )
+            return _DeliveryOutcome.FAILED
+        except Exception as exc:
+            # Transport errors leave the server outcome unknown, and their
+            # details may include the private message body.
+            self.logger.error(
+                "DM delivery to Matrix room %s is uncertain (%s)",
+                room_id,
+                type(exc).__name__,
+            )
+            return _DeliveryOutcome.UNCERTAIN
         if (
             not isinstance(response, RoomSendResponse)
             or response.room_id != room_id
             or not response.event_id
         ):
-            self.logger.error("Failed to forward DM to Matrix room %s", room_id)
-            return
+            if (
+                isinstance(response, RoomSendError)
+                and isinstance(response.status_code, int)
+                and 400 <= response.status_code < 500
+            ):
+                # The server declined the event; the DM was not delivered.
+                self.logger.error(
+                    "Matrix declined the DM to room %s (%s)",
+                    room_id,
+                    type(response).__name__,
+                )
+                return _DeliveryOutcome.FAILED
+            self.logger.error(
+                "DM delivery to Matrix room %s is uncertain; the send response "
+                "is not a confirmation",
+                room_id,
+            )
+            return _DeliveryOutcome.UNCERTAIN
         self.logger.info("Forwarded DM to Matrix room %s", room_id)
+        return _DeliveryOutcome.SENT
 
     async def _forward_to_matrix(
         self, sender_longname: str, sender_id: str, message_text: str
-    ) -> None:
+    ) -> _DeliveryOutcome:
         """Forward literal text within one deadline for connection, join, and send."""
         prefix = "[DM] " if self.dm_prefix else ""
         body = f"{prefix}{sender_longname} ({sender_id}): {message_text}"
+        outcome = _DeliveryOutcome.FAILED
+
+        def report_uncertain() -> None:
+            nonlocal outcome
+            outcome = _DeliveryOutcome.UNCERTAIN
+
         try:
-            await asyncio.wait_for(
-                self._send_to_inbox(body), timeout=_FORWARD_TIMEOUT_SECONDS
+            outcome = await asyncio.wait_for(
+                self._send_to_inbox(body, report_uncertain),
+                timeout=_FORWARD_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
-            self.logger.error("Timed out forwarding DM to Matrix room %s", self.dm_room)
+            # An uncertain outcome was reported at the send itself; a timeout
+            # elsewhere means the message was never dispatched.
+            if outcome is not _DeliveryOutcome.UNCERTAIN:
+                self.logger.error(
+                    "Timed out forwarding DM to Matrix room %s", self.dm_room
+                )
         except Exception as exc:
             # Server error details may include the private message body.
             self.logger.error("Failed to forward DM to Matrix (%s)", type(exc).__name__)
+        return outcome
