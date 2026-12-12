@@ -216,6 +216,40 @@ def test_alias_resolution_requires_a_room_id(plugin, monkeypatch):
     matrix.room_send.assert_not_awaited()
 
 
+def test_alias_repointing_cannot_redirect_delivery(plugin, monkeypatch):
+    """A resolved inbox stays pinned when its alias is later re-pointed."""
+
+    async def scenario():
+        matrix = client({"!room-a:example.org": SimpleNamespace(encrypted=False)})
+        matrix.room_resolve_alias.return_value = RoomResolveAliasResponse(
+            "#inbox:example.org", "!room-a:example.org", []
+        )
+        matrix.room_send = AsyncMock(
+            return_value=RoomSendResponse("$event", "!room-a:example.org")
+        )
+        monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
+        plugin.dm_room = "#inbox:example.org"
+        assert (
+            await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "first")
+            is receiver._DeliveryOutcome.SENT
+        )
+
+        matrix.room_resolve_alias.return_value = RoomResolveAliasResponse(
+            "#inbox:example.org", "!room-b:example.org", []
+        )
+        assert (
+            await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "second")
+            is receiver._DeliveryOutcome.SENT
+        )
+        matrix.room_resolve_alias.assert_awaited_once()
+        assert plugin.get_unmapped_room_ids() == ["!room-a:example.org"]
+        assert [
+            call.kwargs["room_id"] for call in matrix.room_send.await_args_list
+        ] == ["!room-a:example.org", "!room-a:example.org"]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("failure", ["no_client", "join_error", "alias_error"])
 def test_join_failures_refuse_delivery(plugin, monkeypatch, failure):
     """Connection, join and alias failures leave the room unavailable."""
