@@ -36,7 +36,9 @@ resolves it when the first DM arrives and uses that room ID until restart.
 Each forward allows up to 50 seconds for connecting, joining, waiting for room
 state, and sending. The plugin checks membership on the client it sends with,
 including after reconnects. If the inbox is encrypted, configure E2EE for the
-relay account so the plugin can deliver messages there.
+relay account so the plugin can deliver messages there. For plaintext inboxes,
+the SDK must expose the HTTP status of the encryption-state response; a matching
+404 `M_NOT_FOUND` is required before forwarding.
 
 Use a private inbox with an audience appropriate for direct messages. Everyone
 in that Matrix room can read the forwarded messages. Keep the inbox out of
@@ -54,5 +56,5 @@ without DM text. Delivery failures are logged; messages are not stored for retry
 
 ## Requirements
 
-- MMRelay version 1.2.5 or later
+- MMRelay version 1.5.1 or later (mindroom-nio 1.4.12)
 - A Matrix room ID where DMs should be forwarded

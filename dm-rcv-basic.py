@@ -241,6 +241,59 @@ class Plugin(BasePlugin):
             self.logger.info("Joined DM room %s", target_room)
             return target_room
 
+    async def _inbox_encryption_state(
+        self, matrix_client: AsyncClient, room_id: str
+    ) -> bool | None:
+        """Resolve encryption without trusting a default or stale room flag."""
+        room = matrix_client.rooms.get(room_id)
+        encrypted = getattr(room, "encrypted", None)
+        if not isinstance(encrypted, bool):
+            self.logger.error("DM room %s has no known encryption state", room_id)
+            return None
+        if encrypted:
+            return True
+
+        # A room can enter the client's room map before its encryption event
+        # is applied. Only a matching server-side absence confirms plaintext.
+        state = await matrix_client.room_get_state_event(room_id, "m.room.encryption")
+        if isinstance(state, RoomGetStateEventResponse):
+            if (
+                state.room_id != room_id
+                or state.event_type != "m.room.encryption"
+                or state.state_key != ""
+            ):
+                self.logger.error(
+                    "Cannot confirm encryption state of DM room %s", room_id
+                )
+                return None
+            while True:
+                current = matrix_client.rooms.get(room_id)
+                flag = getattr(current, "encrypted", None)
+                if flag is True:
+                    return True
+                if flag is not False:
+                    self.logger.error(
+                        "DM room %s has no known encryption state", room_id
+                    )
+                    return None
+                await asyncio.sleep(_ROOM_SYNC_POLL_SECONDS)
+
+        if not (
+            isinstance(state, RoomGetStateEventError)
+            and state.room_id == room_id
+            and state.status_code == "M_NOT_FOUND"
+            and getattr(state, "http_status", None) == 404
+        ):
+            self.logger.error("Cannot confirm encryption state of DM room %s", room_id)
+            return None
+
+        # Sync may have changed membership or encryption during the request.
+        encrypted = getattr(matrix_client.rooms.get(room_id), "encrypted", None)
+        if not isinstance(encrypted, bool):
+            self.logger.error("DM room %s has no known encryption state", room_id)
+            return None
+        return encrypted
+
     async def _send_to_inbox(self, body: str) -> None:
         """Check membership and send using the same Matrix client."""
         matrix_client = await connect_matrix()
@@ -250,37 +303,11 @@ class Plugin(BasePlugin):
         room_id = await self._ensure_joined(matrix_client)
         if room_id is None:
             return
-        room = matrix_client.rooms.get(room_id)
-        encrypted = getattr(room, "encrypted", None)
+        encrypted = await self._inbox_encryption_state(matrix_client, room_id)
         if encrypted is None:
-            self.logger.error("DM room %s has no known encryption state", room_id)
             return
-        if not encrypted:
-            # A joined room enters the client's room map before its sync batch
-            # applies m.room.encryption, and MatrixRoom.encrypted defaults to
-            # False, so a False flag alone does not prove the room is plaintext.
-            state = await matrix_client.room_get_state_event(
-                room_id, "m.room.encryption"
-            )
-            if isinstance(state, RoomGetStateEventResponse):
-                # The server has an encryption event the client has not
-                # applied yet; wait for sync instead of sending plaintext.
-                while (
-                    getattr(matrix_client.rooms.get(room_id), "encrypted", None)
-                    is not True
-                ):
-                    await asyncio.sleep(_ROOM_SYNC_POLL_SECONDS)
-                encrypted = True
-            elif not (
-                isinstance(state, RoomGetStateEventError)
-                and state.status_code == "M_NOT_FOUND"
-            ):
-                self.logger.error(
-                    "Cannot confirm encryption state of DM room %s", room_id
-                )
-                return
         if encrypted and (
-            not getattr(matrix_client, "e2ee_enabled", False)
+            getattr(matrix_client, "e2ee_enabled", False) is not True
             or getattr(matrix_client, "olm", None) is None
         ):
             self.logger.error(

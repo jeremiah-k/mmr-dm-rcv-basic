@@ -46,6 +46,10 @@ def client(rooms=None):
     """Provide a Matrix client whose sync event is already set."""
     synced = asyncio.Event()
     synced.set()
+    absent = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, ROOM
+    )
+    absent.http_status = 404
     return SimpleNamespace(
         rooms={} if rooms is None else rooms,
         synced=synced,
@@ -53,11 +57,7 @@ def client(rooms=None):
         room_resolve_alias=AsyncMock(
             return_value=RoomResolveAliasResponse("#inbox:example.org", ROOM, [])
         ),
-        room_get_state_event=AsyncMock(
-            return_value=RoomGetStateEventError.from_dict(
-                {"errcode": "M_NOT_FOUND", "error": "Event not found"}, ROOM
-            )
-        ),
+        room_get_state_event=AsyncMock(return_value=absent),
     )
 
 
@@ -518,3 +518,50 @@ def test_delivery_cancellation_propagates(plugin, delivery):
     delivery.room_send.side_effect = asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+
+
+@pytest.mark.parametrize("change", ["encrypted", "left", "invalid"])
+def test_inbox_state_is_rechecked_after_plaintext_query(plugin, delivery, change):
+    """A stale negative encryption query cannot authorize a plaintext send."""
+    absent = delivery.room_get_state_event.return_value
+
+    async def query(*args):
+        if change == "left":
+            delivery.rooms.clear()
+        else:
+            delivery.rooms[ROOM].encrypted = True if change == "encrypted" else None
+        return absent
+
+    delivery.room_get_state_event.side_effect = query
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    delivery.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [None, 403, 500])
+def test_plaintext_requires_an_http_not_found_response(plugin, delivery, status):
+    """The errcode alone does not establish that the encryption event is absent."""
+    delivery.room_get_state_event.return_value.http_status = status
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    delivery.room_send.assert_not_awaited()
+
+
+def test_plaintext_query_must_refer_to_the_inbox(plugin, delivery):
+    """Do not use another room's state to authorize the private inbox."""
+    delivery.room_get_state_event.return_value.room_id = "!other:example.org"
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    delivery.room_send.assert_not_awaited()
+
+
+def test_encryption_applied_during_query_uses_e2ee(plugin, delivery):
+    """A newly applied encryption flag may proceed with a working crypto store."""
+    absent = delivery.room_get_state_event.return_value
+    delivery.e2ee_enabled = True
+    delivery.olm = object()
+
+    async def query(*args):
+        delivery.rooms[ROOM].encrypted = True
+        return absent
+
+    delivery.room_get_state_event.side_effect = query
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    delivery.room_send.assert_awaited_once()
