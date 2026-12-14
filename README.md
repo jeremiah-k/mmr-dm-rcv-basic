@@ -34,7 +34,9 @@ accept inbox invitations using the configured room ID without a
 resolves it when the first DM arrives and uses that room ID until restart.
 
 Each forward allows up to 50 seconds for connecting, joining, waiting for room
-state, and sending. The plugin checks membership on the client it sends with,
+state, and sending. Set `meshtastic.plugin_timeout: 60` in the relay configuration
+to allow the plugin to report its own delivery outcome before the relay stops
+waiting (the relay defaults to 5 seconds). The plugin checks membership on the client it sends with,
 including after reconnects. If the inbox is encrypted, configure E2EE for the
 relay account so the plugin can deliver messages there. For plaintext inboxes,
 the SDK must expose the HTTP status of the encryption-state response; a matching
