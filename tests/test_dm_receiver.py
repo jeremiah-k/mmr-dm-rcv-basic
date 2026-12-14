@@ -607,6 +607,21 @@ def test_pre_dispatch_client_error_reports_failed(plugin, delivery, caplog, exce
     assert "malformed content" not in caplog.text
 
 
+def test_response_decode_error_is_reported_uncertain(plugin, delivery, caplog):
+    """A response that cannot be decoded arrives after the request left."""
+    delivery.room_send.side_effect = UnicodeDecodeError(
+        "utf-8", b"\xff", 0, 1, "invalid start byte"
+    )
+    with caplog.at_level(logging.INFO):
+        assert (
+            asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+            is True
+        )
+    assert delivery.room_send.await_count == 1
+    assert "delivery outcome: uncertain" in caplog.text
+    assert "Forwarded DM" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "exception",
     [ConnectionError("private payload in an exception"), RuntimeError("boom")],

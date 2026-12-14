@@ -379,6 +379,15 @@ class Plugin(BasePlugin):
                 room_id,
             )
             raise
+        except UnicodeDecodeError as exc:
+            # A response that cannot be decoded still arrives after the request
+            # left the process, so the delivery outcome is unknown.
+            self.logger.error(
+                "DM delivery to Matrix room %s is uncertain (%s)",
+                room_id,
+                type(exc).__name__,
+            )
+            return _DeliveryOutcome.UNCERTAIN
         except (LocalProtocolError, ValueError, TypeError) as exc:
             # The client refused before any request left the process, so the
             # message was never dispatched. Exception details may include the
