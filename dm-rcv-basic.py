@@ -405,8 +405,8 @@ class Plugin(BasePlugin):
         ):
             if (
                 isinstance(response, RoomSendError)
-                and isinstance(response.status_code, int)
-                and 400 <= response.status_code < 500
+                and isinstance(response.http_status, int)
+                and 400 <= response.http_status < 500
             ):
                 # The server declined the event; the DM was not delivered.
                 self.logger.error(
