@@ -292,6 +292,10 @@ class Plugin(BasePlugin):
             room_id=room_id,
             message_type="m.room.message",
             content={"msgtype": "m.text", "body": body},
+            # Deliberate: MMRelay's E2EE policy is trust on first use and
+            # delivers to unverified devices (docs/E2EE.md); refusing them
+            # would drop every encrypted DM until the inbox devices are
+            # verified.
             ignore_unverified_devices=True,
         )
         if (
