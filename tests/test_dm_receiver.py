@@ -316,6 +316,15 @@ def packet(**overrides):
     return value
 
 
+def send_error(
+    errcode: str, message: str, http_status: int | None = None
+) -> RoomSendError:
+    """Build a RoomSendError as nio parses one, with the transport status."""
+    error = RoomSendError.from_dict({"errcode": errcode, "error": message}, ROOM)
+    error.http_status = http_status
+    return error
+
+
 @pytest.mark.parametrize("prefix", [True, False])
 def test_dm_body_is_literal_and_blocking_helpers_run_off_loop(
     plugin, delivery, monkeypatch, caplog, prefix
@@ -543,8 +552,9 @@ def test_numeric_sender_is_normalized_for_lookup_and_display(
     "response",
     [
         None,
-        RoomSendError("Forbidden"),
-        RoomSendError("Overloaded", status_code=502),
+        send_error("M_UNKNOWN", "Forbidden"),
+        send_error("M_LIMIT_EXCEEDED", "Overloaded", 502),
+        RoomSendError("Forbidden", status_code=403),
         RoomSendResponse("", ROOM),
         RoomSendResponse("$event", "!other:example.org"),
     ],
@@ -563,7 +573,7 @@ def test_unconfirmed_sends_are_reported_uncertain(plugin, delivery, caplog, resp
 
 def test_client_declined_sends_report_failed(plugin, delivery, caplog):
     """A 4xx rejection is an established non-delivery, not an unknown."""
-    delivery.room_send.return_value = RoomSendError("Forbidden", status_code=403)
+    delivery.room_send.return_value = send_error("M_FORBIDDEN", "Forbidden", 403)
     with caplog.at_level(logging.INFO):
         assert (
             asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
