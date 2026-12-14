@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from mmrelay import matrix_utils
+from mmrelay import matrix_utils, meshtastic_utils
 from mmrelay.plugins import base_plugin
 from nio import (
     JoinResponse,
@@ -252,7 +252,11 @@ def test_join_cancellation_propagates_and_releases_lock(plugin):
 @pytest.fixture
 def delivery(plugin, monkeypatch):
     """Keep the real DM detector while replacing network I/O."""
-    plugin._my_node_id = 0x12345678
+    monkeypatch.setattr(
+        meshtastic_utils,
+        "connect_meshtastic",
+        lambda: SimpleNamespace(myInfo=SimpleNamespace(my_node_num=0x12345678)),
+    )
     matrix = client({ROOM: SimpleNamespace(encrypted=False)})
     matrix.room_send = AsyncMock(return_value=RoomSendResponse("$event", ROOM))
     connect = AsyncMock(return_value=matrix)
