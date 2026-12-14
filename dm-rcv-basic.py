@@ -33,7 +33,6 @@ from mmrelay.plugins.base_plugin import BasePlugin
 from nio import (
     AsyncClient,
     JoinResponse,
-    LocalProtocolError,
     RoomGetStateEventError,
     RoomGetStateEventResponse,
     RoomResolveAliasResponse,
@@ -51,13 +50,11 @@ class _DeliveryOutcome(enum.Enum):
 
     The handler consumes every claimed DM regardless of delivery; the
     delivery attempt itself reports sent, failed, or uncertain. Failed
-    marks established non-delivery: a refusal before the send, a client
-    error raised before any request left the process, or the server
-    declining the event with a 4xx response. Uncertain covers any send
-    whose outcome is not established — a timeout, a cancellation, an HTTP
-    transport error, a 5xx server error, or a response that is not a
-    valid confirmation — and is never retried and never downgraded to
-    plaintext.
+    marks established non-delivery: a refusal before the send or a 4xx
+    rejection when the SDK cannot have retried an ambiguous request.
+    Uncertain covers a send whose outcome is not established, including
+    exceptions from the SDK send boundary and unconfirmed responses. The
+    plugin never retries or downgrades an uncertain send to plaintext.
     """
 
     SENT = "sent"
@@ -335,11 +332,10 @@ class Plugin(BasePlugin):
     ) -> _DeliveryOutcome:
         """Check membership and send using the same Matrix client.
 
-        Returns the delivery outcome. Established non-deliveries report
-        failed: a refusal before the send, a client error raised before any
-        request left the process, or a 4xx server rejection. Everything
-        else at or beyond the send that is not a confirmation reports an
-        uncertain outcome. A cancellation propagates.
+        Return failed before the send boundary, sent on confirmation, and
+        uncertain when delivery cannot be established. A final 4xx is only
+        proof of non-delivery if the SDK did not permit ambiguous retries.
+        Cancellation propagates.
         """
         matrix_client = await connect_matrix()
         if matrix_client is None:
@@ -360,6 +356,11 @@ class Plugin(BasePlugin):
             )
             return _DeliveryOutcome.FAILED
 
+        # The public SDK method encompasses preparation, HTTP retries and
+        # response processing. Its exception types do not identify the
+        # phase of failure, so crossing this boundary makes the outcome
+        # uncertain until a valid response establishes otherwise.
+        report_uncertain()
         try:
             response = await matrix_client.room_send(
                 room_id=room_id,
@@ -372,52 +373,43 @@ class Plugin(BasePlugin):
                 ignore_unverified_devices=True,
             )
         except asyncio.CancelledError:
-            report_uncertain()
             self.logger.error(
                 "DM delivery to Matrix room %s is uncertain; the send may have "
                 "reached the server",
                 room_id,
             )
             raise
-        except UnicodeDecodeError as exc:
-            # A response that cannot be decoded still arrives after the request
-            # left the process, so the delivery outcome is unknown.
-            self.logger.error(
-                "DM delivery to Matrix room %s is uncertain (%s)",
-                room_id,
-                type(exc).__name__,
-            )
-            return _DeliveryOutcome.UNCERTAIN
-        except (LocalProtocolError, ValueError, TypeError) as exc:
-            # The client refused before any request left the process, so the
-            # message was never dispatched. Exception details may include the
-            # private message body.
-            self.logger.error(
-                "Failed to forward DM to Matrix room %s (%s)",
-                room_id,
-                type(exc).__name__,
-            )
-            return _DeliveryOutcome.FAILED
         except Exception as exc:
-            # Transport errors leave the server outcome unknown, and their
-            # details may include the private message body.
+            # Exception details may include the private message body.
             self.logger.error(
                 "DM delivery to Matrix room %s is uncertain (%s)",
                 room_id,
                 type(exc).__name__,
             )
             return _DeliveryOutcome.UNCERTAIN
+        http_status = getattr(
+            getattr(response, "transport_response", None), "status", None
+        )
         if (
             not isinstance(response, RoomSendResponse)
             or response.room_id != room_id
-            or not response.event_id
+            or not isinstance(response.event_id, str)
+            or not response.event_id.startswith("$")
+            or len(response.event_id) < 2
+            or type(http_status) is not int
+            or not 200 <= http_status < 300
         ):
             if (
                 isinstance(response, RoomSendError)
-                and isinstance(response.http_status, int)
+                and response.room_id == room_id
+                and type(response.http_status) is int
                 and 400 <= response.http_status < 500
+                and getattr(
+                    getattr(matrix_client, "config", None), "max_timeouts", None
+                )
+                == 0
             ):
-                # The server declined the event; the DM was not delivered.
+                # No ambiguous transport retry could have preceded the rejection.
                 self.logger.error(
                     "Matrix declined the DM to room %s (%s)",
                     room_id,
@@ -459,5 +451,9 @@ class Plugin(BasePlugin):
                 )
         except Exception as exc:
             # Server error details may include the private message body.
-            self.logger.error("Failed to forward DM to Matrix (%s)", type(exc).__name__)
+            self.logger.error(
+                "DM forwarding ended with outcome %s (%s)",
+                outcome.value,
+                type(exc).__name__,
+            )
         return outcome

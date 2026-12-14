@@ -48,7 +48,8 @@ def client(rooms=None):
     synced = asyncio.Event()
     synced.set()
     absent = RoomGetStateEventError.from_dict(
-        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, ROOM
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"},
+        next(iter(rooms), ROOM) if rooms else ROOM,
     )
     absent.http_status = 404
     return SimpleNamespace(
@@ -94,8 +95,8 @@ def test_recreated_client_rejoins_room(plugin, monkeypatch):
             return JoinResponse(room_id)
 
         second.join.side_effect = join
-        first.room_send = AsyncMock(return_value=RoomSendResponse("$first", ROOM))
-        second.room_send = AsyncMock(return_value=RoomSendResponse("$second", ROOM))
+        first.room_send = AsyncMock(return_value=send_response("$first", ROOM))
+        second.room_send = AsyncMock(return_value=send_response("$second", ROOM))
         monkeypatch.setattr(
             receiver, "connect_matrix", AsyncMock(side_effect=[first, second])
         )
@@ -133,7 +134,7 @@ def test_room_sync_timeout_is_bounded_and_retryable(plugin, monkeypatch, caplog)
 
     async def scenario():
         matrix = client()
-        matrix.room_send = AsyncMock(return_value=RoomSendResponse("$event", ROOM))
+        matrix.room_send = AsyncMock(return_value=send_response("$event", ROOM))
         monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.01)
         monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
         await asyncio.wait_for(
@@ -225,7 +226,7 @@ def test_alias_repointing_cannot_redirect_delivery(plugin, monkeypatch):
             "#inbox:example.org", "!room-a:example.org", []
         )
         matrix.room_send = AsyncMock(
-            return_value=RoomSendResponse("$event", "!room-a:example.org")
+            return_value=send_response("$event", "!room-a:example.org")
         )
         monkeypatch.setattr(receiver, "connect_matrix", AsyncMock(return_value=matrix))
         plugin.dm_room = "#inbox:example.org"
@@ -293,7 +294,7 @@ def delivery(plugin, monkeypatch):
         lambda: SimpleNamespace(myInfo=SimpleNamespace(my_node_num=0x12345678)),
     )
     matrix = client({ROOM: SimpleNamespace(encrypted=False)})
-    matrix.room_send = AsyncMock(return_value=RoomSendResponse("$event", ROOM))
+    matrix.room_send = AsyncMock(return_value=send_response("$event", ROOM))
     connect = AsyncMock(return_value=matrix)
     monkeypatch.setattr(receiver, "connect_matrix", connect)
     monkeypatch.setattr(
@@ -314,6 +315,13 @@ def packet(**overrides):
     }
     value.update(overrides)
     return value
+
+
+def send_response(event_id: str, room_id: str, status: int = 200) -> RoomSendResponse:
+    """Attach the HTTP response status as the SDK does for real sends."""
+    response = RoomSendResponse(event_id, room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
 
 
 def send_error(
@@ -555,8 +563,12 @@ def test_numeric_sender_is_normalized_for_lookup_and_display(
         send_error("M_UNKNOWN", "Forbidden"),
         send_error("M_LIMIT_EXCEEDED", "Overloaded", 502),
         RoomSendError("Forbidden", status_code=403),
-        RoomSendResponse("", ROOM),
-        RoomSendResponse("$event", "!other:example.org"),
+        send_response("", ROOM),
+        send_response("$event", "!other:example.org"),
+        send_response("$event", ROOM, 500),
+        send_response("not-an-event-id", ROOM),
+        RoomSendResponse("$event", ROOM),
+        send_error("M_FORBIDDEN", "Forbidden", 403),
     ],
 )
 def test_unconfirmed_sends_are_reported_uncertain(plugin, delivery, caplog, response):
@@ -573,6 +585,7 @@ def test_unconfirmed_sends_are_reported_uncertain(plugin, delivery, caplog, resp
 
 def test_client_declined_sends_report_failed(plugin, delivery, caplog):
     """A 4xx rejection is an established non-delivery, not an unknown."""
+    delivery.config = SimpleNamespace(max_timeouts=0)
     delivery.room_send.return_value = send_error("M_FORBIDDEN", "Forbidden", 403)
     with caplog.at_level(logging.INFO):
         assert (
@@ -590,10 +603,13 @@ def test_client_declined_sends_report_failed(plugin, delivery, caplog):
     [
         LocalProtocolError("unknown room"),
         ValueError("malformed content"),
+        TypeError("malformed content"),
     ],
 )
-def test_pre_dispatch_client_error_reports_failed(plugin, delivery, caplog, exception):
-    """A client refusal before dispatch is an established non-delivery."""
+def test_sdk_send_errors_without_phase_evidence_are_uncertain(
+    plugin, delivery, caplog, exception
+):
+    """An exception from the public send method cannot establish its phase."""
     delivery.room_send.side_effect = exception
     with caplog.at_level(logging.INFO):
         assert (
@@ -601,8 +617,7 @@ def test_pre_dispatch_client_error_reports_failed(plugin, delivery, caplog, exce
             is True
         )
     assert delivery.room_send.await_count == 1
-    assert "delivery outcome: failed" in caplog.text
-    assert "uncertain" not in caplog.text
+    assert "delivery outcome: uncertain" in caplog.text
     assert "unknown room" not in caplog.text
     assert "malformed content" not in caplog.text
 
@@ -750,7 +765,7 @@ def test_dm_is_consumed_on_every_delivery_outcome(
 
         delivery.room_send.side_effect = pending_send
     else:
-        delivery.room_send.return_value = RoomSendResponse("", ROOM)
+        delivery.room_send.return_value = send_response("", ROOM)
 
     with caplog.at_level(logging.INFO):
         assert (
@@ -781,7 +796,7 @@ def test_ambiguous_timeout_is_never_resent(plugin, delivery, monkeypatch, caplog
         assert delivery.rooms[ROOM].encrypted is False
 
         delivery.room_send.side_effect = None
-        delivery.room_send.return_value = RoomSendResponse("$later", ROOM)
+        delivery.room_send.return_value = send_response("$later", ROOM)
         assert (
             await plugin.handle_meshtastic_message(
                 packet(decoded={"portnum": "TEXT_MESSAGE_APP", "text": "later note"}),
@@ -801,3 +816,23 @@ def test_ambiguous_timeout_is_never_resent(plugin, delivery, monkeypatch, caplog
 
     with caplog.at_level(logging.INFO):
         asyncio.run(scenario())
+
+
+def test_http_rejection_after_possible_sdk_retry_is_uncertain(plugin, delivery, caplog):
+    """A later rejection does not disprove an earlier accepted transaction."""
+    delivery.config = SimpleNamespace(max_timeouts=1)
+    delivery.room_send.return_value = send_error("M_FORBIDDEN", "Forbidden", 403)
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    assert "delivery outcome: uncertain" in caplog.text
+    delivery.room_send.assert_awaited_once()
+
+
+def test_rejection_for_another_room_is_not_a_delivery_result(plugin, delivery, caplog):
+    delivery.config = SimpleNamespace(max_timeouts=0)
+    response = send_error("M_FORBIDDEN", "Forbidden", 403)
+    response.room_id = "!other:example.org"
+    delivery.room_send.return_value = response
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
+    assert "delivery outcome: uncertain" in caplog.text
