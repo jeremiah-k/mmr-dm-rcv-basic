@@ -162,9 +162,16 @@ class Plugin(BasePlugin):
                 if type(sender_num) is int and 0 < sender_num < 0xFFFFFFFF
                 else "unknown"
             )
-        sender_longname = (
-            longname or await asyncio.to_thread(get_longname, sender_id) or sender_id
-        )
+        sender_longname = longname
+        if not sender_longname:
+            try:
+                sender_longname = await asyncio.to_thread(get_longname, sender_id)
+            except Exception as exc:
+                self.logger.warning(
+                    "Cannot resolve DM sender %s (%s)", sender_id, type(exc).__name__
+                )
+        if not isinstance(sender_longname, str) or not sender_longname:
+            sender_longname = sender_id
 
         self.logger.info(
             "Received text DM from %s (%d characters)", sender_id, len(message_text)

@@ -565,3 +565,15 @@ def test_encryption_applied_during_query_uses_e2ee(plugin, delivery):
     delivery.room_get_state_event.side_effect = query
     assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", "Sender", ""))
     delivery.room_send.assert_awaited_once()
+
+
+def test_sender_lookup_failure_does_not_discard_a_claimed_dm(
+    plugin, delivery, monkeypatch, caplog
+):
+    """Sender metadata is optional once the packet has been claimed."""
+    monkeypatch.setattr(receiver, "get_longname", Mock(side_effect=OSError("private")))
+    assert asyncio.run(plugin.handle_meshtastic_message(packet(), "", None, ""))
+    assert delivery.room_send.call_args.kwargs["content"]["body"] == (
+        "[DM] !a4bf9d0c (!a4bf9d0c): hello"
+    )
+    assert "private" not in caplog.text
