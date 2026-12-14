@@ -12,7 +12,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from mmrelay import matrix_utils
 from mmrelay.plugins import base_plugin
-from nio import JoinResponse, RoomResolveAliasResponse, RoomSendError, RoomSendResponse
+from nio import (
+    JoinResponse,
+    RoomGetStateEventError,
+    RoomGetStateEventResponse,
+    RoomResolveAliasResponse,
+    RoomSendError,
+    RoomSendResponse,
+)
 
 ROOM = "!inbox:example.org"
 SPEC = importlib.util.spec_from_file_location(
@@ -45,6 +52,11 @@ def client(rooms=None):
         join=AsyncMock(return_value=JoinResponse(ROOM)),
         room_resolve_alias=AsyncMock(
             return_value=RoomResolveAliasResponse("#inbox:example.org", ROOM, [])
+        ),
+        room_get_state_event=AsyncMock(
+            return_value=RoomGetStateEventError.from_dict(
+                {"errcode": "M_NOT_FOUND", "error": "Event not found"}, ROOM
+            )
         ),
     )
 
@@ -359,6 +371,64 @@ def test_text_on_other_ports_and_reactions_are_not_forwarded(plugin, delivery, d
         plugin.handle_meshtastic_message(packet(decoded=decoded), "", "Sender", "")
     )
     delivery.room_send.assert_not_awaited()
+
+
+def test_plaintext_room_is_confirmed_with_the_server(plugin, delivery):
+    """A default encrypted flag is confirmed with the server before plaintext."""
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "hello"))
+
+    delivery.room_get_state_event.assert_awaited_once_with(ROOM, "m.room.encryption")
+    delivery.room_send.assert_awaited_once()
+
+
+def test_late_encryption_event_waits_for_sync_before_sending(plugin, delivery):
+    """An encryption event the server holds is never bypassed as plaintext."""
+    delivery.room_get_state_event.return_value = RoomGetStateEventResponse(
+        content={"algorithm": "m.megolm.v1.aes-sha2"},
+        event_type="m.room.encryption",
+        state_key="",
+        room_id=ROOM,
+    )
+    delivery.e2ee_enabled = True
+    delivery.olm = object()
+    room = delivery.rooms[ROOM]
+
+    async def scenario():
+        asyncio.get_running_loop().call_later(0.05, setattr, room, "encrypted", True)
+        await plugin._forward_to_matrix("Sender", "!a4bf9d0c", "hello")
+
+    asyncio.run(scenario())
+    delivery.room_send.assert_awaited_once()
+
+
+def test_unapplied_encryption_event_refuses_plaintext(
+    plugin, delivery, monkeypatch, caplog
+):
+    """No plaintext leaves while the encryption state is unapplied."""
+    delivery.room_get_state_event.return_value = RoomGetStateEventResponse(
+        content={"algorithm": "m.megolm.v1.aes-sha2"},
+        event_type="m.room.encryption",
+        state_key="",
+        room_id=ROOM,
+    )
+    monkeypatch.setattr(receiver, "_FORWARD_TIMEOUT_SECONDS", 0.05)
+
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+
+    delivery.room_send.assert_not_awaited()
+    assert "Timed out forwarding DM" in caplog.text
+
+
+def test_unknown_room_encryption_state_refuses_send(plugin, delivery, caplog):
+    """A failed encryption-state query is never treated as plaintext."""
+    delivery.room_get_state_event.return_value = RoomGetStateEventError.from_dict(
+        {"errcode": "M_FORBIDDEN", "error": "Not allowed"}, ROOM
+    )
+
+    asyncio.run(plugin._forward_to_matrix("Sender", "!a4bf9d0c", "private"))
+
+    delivery.room_send.assert_not_awaited()
+    assert "Cannot confirm encryption state" in caplog.text
 
 
 @pytest.mark.parametrize(

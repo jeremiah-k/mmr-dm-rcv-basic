@@ -29,7 +29,14 @@ from meshtastic.protobuf.portnums_pb2 import TEXT_MESSAGE_APP
 from mmrelay.db_utils import get_longname
 from mmrelay.matrix_utils import connect_matrix
 from mmrelay.plugins.base_plugin import BasePlugin
-from nio import AsyncClient, JoinResponse, RoomResolveAliasResponse, RoomSendResponse
+from nio import (
+    AsyncClient,
+    JoinResponse,
+    RoomGetStateEventError,
+    RoomGetStateEventResponse,
+    RoomResolveAliasResponse,
+    RoomSendResponse,
+)
 
 _FORWARD_TIMEOUT_SECONDS = 50.0
 _ROOM_SYNC_POLL_SECONDS = 0.1
@@ -248,6 +255,30 @@ class Plugin(BasePlugin):
         if encrypted is None:
             self.logger.error("DM room %s has no known encryption state", room_id)
             return
+        if not encrypted:
+            # A joined room enters the client's room map before its sync batch
+            # applies m.room.encryption, and MatrixRoom.encrypted defaults to
+            # False, so a False flag alone does not prove the room is plaintext.
+            state = await matrix_client.room_get_state_event(
+                room_id, "m.room.encryption"
+            )
+            if isinstance(state, RoomGetStateEventResponse):
+                # The server has an encryption event the client has not
+                # applied yet; wait for sync instead of sending plaintext.
+                while (
+                    getattr(matrix_client.rooms.get(room_id), "encrypted", None)
+                    is not True
+                ):
+                    await asyncio.sleep(_ROOM_SYNC_POLL_SECONDS)
+                encrypted = True
+            elif not (
+                isinstance(state, RoomGetStateEventError)
+                and state.status_code == "M_NOT_FOUND"
+            ):
+                self.logger.error(
+                    "Cannot confirm encryption state of DM room %s", room_id
+                )
+                return
         if encrypted and (
             not getattr(matrix_client, "e2ee_enabled", False)
             or getattr(matrix_client, "olm", None) is None
