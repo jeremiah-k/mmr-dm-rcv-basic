@@ -2,7 +2,7 @@
 # To learn more about the format of this file, see https://docs.trunk.io/reference/trunk-yaml
 version: 0.1
 cli:
-  version: 1.25.0
+  version: 1.29.0
 # Trunk provides extensibility via plugins. (https://docs.trunk.io/plugins)
 plugins:
   sources:
@@ -17,17 +17,17 @@ runtimes:
 # This is the section where you manage your linters. (https://docs.trunk.io/check/configuration)
 lint:
   enabled:
-    - checkov@3.3.26
+    - checkov@3.4.15
     - taplo@0.10.0
     - yamllint@1.38.0
     - bandit@1.9.4
-    - black@26.10.0
+    - black@26.12.0
     - git-diff-check
     - isort@9.0.2
-    - markdownlint@0.49.1
-    - prettier@3.9.9
-    - ruff@0.17.0
-    - trufflehog@3.99.2
+    - markdownlint@0.50.1
+    - prettier@3.10.3
+    - ruff@0.17.7
+    - trufflehog@3.100.1
   ignore:
     # Pytest asserts are the test suite's mechanism, not unchecked security claims.
     - linters: [bandit]
