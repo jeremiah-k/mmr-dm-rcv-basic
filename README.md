@@ -34,31 +34,38 @@ accept inbox invitations using the configured room ID without a
 resolves it when the first DM arrives and uses that room ID until restart.
 
 Each forward allows up to 50 seconds for connecting, joining, waiting for room
-state, and sending. Set `meshtastic.plugin_timeout: 60` in the relay configuration
-to allow the plugin to report its own delivery outcome before the relay stops
-waiting (the relay defaults to 5 seconds). The plugin checks membership on the
-client it sends with, including after reconnects. If the inbox is encrypted, configure E2EE for the
-relay account so the plugin can deliver messages there. For plaintext inboxes,
-the SDK must expose the HTTP status of the encryption-state response; a matching
-404 `M_NOT_FOUND` is required before forwarding.
+state, and sending. Set `meshtastic.plugin_timeout: 60` in the relay
+configuration to allow the plugin to report its own delivery outcome before
+the relay stops waiting (the relay defaults to 5 seconds).
 
-Use a private inbox with an audience appropriate for direct messages. Everyone
-in that Matrix room can read the forwarded messages. Keep the inbox out of
-`matrix_rooms` unless ordinary conversation there should also reach the mesh.
-The plugin does not send Matrix replies back to the DM sender. Radio reactions
-are excluded from the inbox.
+The plugin checks membership on the client it sends with, including after
+reconnects.
+
+If the inbox is encrypted, configure E2EE for the relay account so the plugin
+can deliver messages there. For plaintext inboxes, the SDK must expose the
+HTTP status of the encryption-state response; a matching 404 `M_NOT_FOUND` is
+required before forwarding.
+
+- Use a private inbox with an audience appropriate for direct messages.
+- Everyone in that Matrix room can read the forwarded messages.
+- Keep the inbox out of `matrix_rooms` unless ordinary conversation there
+  should also reach the mesh.
+- The plugin does not send Matrix replies back to the DM sender.
+- Radio reactions are excluded from the inbox.
 
 ## Message Format
 
 Messages appear as: `[DM] Longname (DeviceID): Message`
 
 Names and message text preserve whitespace and literal Markdown or HTML
-characters. Plugin logs include sender IDs and message lengths,
-without DM text. The relay itself can log packet content if full-packet debug
-logging is enabled. Delivery is reported as sent, failed, or uncertain. The
-SDK may retry an HTTP transaction with the same transaction ID; the plugin
-never starts a second delivery attempt for an uncertain outcome. Messages are
-not stored for retry.
+characters.
+
+Plugin logs include sender IDs and message lengths, without DM text. The
+relay itself can log packet content if full-packet debug logging is enabled.
+
+Delivery is reported as sent, failed, or uncertain. The SDK may retry an HTTP
+transaction with the same transaction ID; the plugin never starts a second
+delivery attempt for an uncertain outcome. Messages are not stored for retry.
 
 ## Requirements
 
